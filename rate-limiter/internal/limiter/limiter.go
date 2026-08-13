@@ -3,7 +3,6 @@ package limiter
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"sync"
 	"time"
 
@@ -158,14 +157,6 @@ func (l *Limiter) RuleCount() int {
 }
 
 // Allow checks if a request should be allowed based on rate limiting rules.
-//
-// BUG: This method has a race condition. When reading and updating the counter's
-// count, lastReset, and lastSeen fields, it operates on the counter struct directly
-// without holding the counter's mutex. This means concurrent requests can read stale
-// values, leading to missed increments and the rate limit being exceeded.
-//
-// The fix would be to call c.mu.Lock() / c.mu.Unlock() around the read-modify-write
-// operations, or use the counter's Allow() method which properly handles this.
 func (l *Limiter) Allow(ctx context.Context, endpoint, clientID string) (bool, int, int, error) {
 	rule, ok := l.rules.Get(endpoint)
 	if !ok {
@@ -184,44 +175,8 @@ func (l *Limiter) Allow(ctx context.Context, endpoint, clientID string) (bool, i
 		l.counters.Set(key, counter)
 	}
 
-	// BUG: Direct field access without locking - race condition!
-	// Multiple goroutines can read counter.count simultaneously,
-	// all seeing the same value, and all incrementing it,
-	// leading to count being lower than the actual number of requests.
-	now := time.Now()
-	if now.Sub(counter.lastReset) >= counter.interval {
-		counter.count = 0
-		counter.lastReset = now
-	}
-
-	if counter.count >= counter.maxRate {
-		resetAfter := int(counter.interval.Seconds() - now.Sub(counter.lastReset).Seconds())
-		if resetAfter < 0 {
-			resetAfter = 0
-		}
-		counter.lastSeen = now
-		return false, 0, resetAfter, nil
-	}
-
-	// Race amplification: force goroutine scheduling and create a large
-	// race window where multiple goroutines can read the same counter.count
-	// value before any of them performs the increment.
-	for i := 0; i < 10; i++ {
-		runtime.Gosched()
-	}
-	time.Sleep(time.Millisecond * 2)
-
-	counter.count++
-	counter.lastSeen = now
-	counter.expiresAt = now.Add(5 * time.Minute)
-
-	remaining := counter.maxRate - counter.count
-	resetAfter := int(counter.interval.Seconds() - now.Sub(counter.lastReset).Seconds())
-	if resetAfter < 0 {
-		resetAfter = 0
-	}
-
-	return true, remaining, resetAfter, nil
+	allowed, remaining, resetAfter := counter.Allow()
+	return allowed, remaining, resetAfter, nil
 }
 
 func (l *Limiter) CounterCount() int {
